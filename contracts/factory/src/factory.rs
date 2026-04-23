@@ -8,6 +8,10 @@ enum DataKey {
     WasmHash,
     Admin,
     Tokens,
+    /// WASM hash for the wrapper contract.
+    WrapperWasmHash,
+    /// Registry of deployed wrapper contracts.
+    Wrappers,
 }
 
 #[contract]
@@ -248,5 +252,82 @@ impl TokenFactory {
         let admin: Address = e.storage().instance().get(&DataKey::Admin).expect("not initialized");
         admin.require_auth();
         e.storage().instance().set(&DataKey::WasmHash, &new_wasm_hash);
+    }
+
+    // ── Wrapper support ───────────────────────────────────────────────────────
+
+    /// Store the WASM hash for the wrapper contract so the factory can deploy it.
+    ///
+    /// # Authorization
+    /// Requires the factory administrator to authorize.
+    pub fn set_wrapper_wasm_hash(e: Env, wasm_hash: BytesN<32>) {
+        let admin: Address = e.storage().instance().get(&DataKey::Admin).expect("not initialized");
+        admin.require_auth();
+        e.storage().instance().set(&DataKey::WrapperWasmHash, &wasm_hash);
+    }
+
+    /// Deploy a new SoroMint wrapper contract for a given underlying SAC token.
+    ///
+    /// # Arguments
+    /// * `salt`       - Unique 32-byte deployment salt.
+    /// * `admin`      - Administrator of the new wrapper.
+    /// * `underlying` - Address of the SAC token to wrap (e.g. native XLM SAC).
+    /// * `decimals`   - Decimal precision (should match the underlying token).
+    /// * `name`       - Human-readable name for the wrapped token.
+    /// * `symbol`     - Ticker symbol for the wrapped token.
+    ///
+    /// # Returns
+    /// Address of the newly deployed wrapper contract.
+    ///
+    /// # Events
+    /// Emits a `(factory, wrap_deploy)` event with the wrapper address and admin.
+    pub fn create_wrapper(
+        e: Env,
+        salt: BytesN<32>,
+        admin: Address,
+        underlying: Address,
+        decimals: u32,
+        name: String,
+        symbol: String,
+    ) -> Address {
+        let wasm_hash: BytesN<32> = e
+            .storage()
+            .instance()
+            .get(&DataKey::WrapperWasmHash)
+            .expect("wrapper wasm hash not set");
+
+        let address = e.deployer().with_current_contract(salt).deploy_v2(wasm_hash, ());
+
+        let init_args = soroban_sdk::vec![
+            &e,
+            admin.clone().into_val(&e),
+            underlying.into_val(&e),
+            decimals.into_val(&e),
+            name.into_val(&e),
+            symbol.into_val(&e),
+        ];
+
+        e.invoke_contract::<()>(&address, &Symbol::new(&e, "initialize"), init_args);
+
+        let mut wrappers: Vec<Address> = e
+            .storage()
+            .instance()
+            .get(&DataKey::Wrappers)
+            .unwrap_or(Vec::new(&e));
+        wrappers.push_back(address.clone());
+        e.storage().instance().set(&DataKey::Wrappers, &wrappers);
+
+        let topics = (symbol_short!("factory"), symbol_short!("wrap_dep"));
+        e.events().publish(topics, (address.clone(), admin));
+
+        address
+    }
+
+    /// Return all wrapper contracts deployed by this factory.
+    pub fn get_wrappers(e: Env) -> Vec<Address> {
+        e.storage()
+            .instance()
+            .get(&DataKey::Wrappers)
+            .unwrap_or(Vec::new(&e))
     }
 }
